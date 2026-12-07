@@ -25,6 +25,13 @@ import (
 type endpointServer struct {
 	// endpoint is the underlying local endpoint.
 	endpoint synchronization.Endpoint
+	// snapshotEncoder encodes scan snapshots, reusing unchanged directory encodings.
+	snapshotEncoder core.SnapshotEncoder
+	// lastSnapshot and lastSnapshotBytes are the most recently encoded scan
+	// snapshot and its encoding. Snapshots aren't modified once returned, so an
+	// unchanged snapshot can reuse its encoding.
+	lastSnapshot      *core.Snapshot
+	lastSnapshotBytes []byte
 	// flusher flushes the outbound control stream.
 	flusher streampkg.Flusher
 	// encoder is the control stream encoder.
@@ -295,9 +302,6 @@ func (s *endpointServer) serveScan(request *ScanRequest) error {
 	// Start a Goroutine to execute the scan and send a response when done.
 	responseSendErrors := make(chan error, 1)
 	go func() {
-		// Configure Protocol Buffers marshaling to be deterministic.
-		marshaling := proto.MarshalOptions{Deterministic: true}
-
 		// Create an rsync engine.
 		engine := rsync.NewEngine()
 
@@ -309,14 +313,13 @@ func (s *endpointServer) serveScan(request *ScanRequest) error {
 				Error:    err.Error(),
 				TryAgain: tryAgain,
 			}
-		} else if snapshotBytes, err := marshaling.Marshal(snapshot); err != nil {
-			response = &ScanResponse{
-				Error: fmt.Errorf("unable to marshal snapshot: %w", err).Error(),
-			}
 		} else {
+			if snapshot != s.lastSnapshot {
+				s.lastSnapshot, s.lastSnapshotBytes = snapshot, s.snapshotEncoder.Encode(snapshot)
+			}
 			response = &ScanResponse{
 				SnapshotDelta: engine.DeltifyBytes(
-					snapshotBytes,
+					s.lastSnapshotBytes,
 					request.BaselineSnapshotSignature,
 					0,
 				),

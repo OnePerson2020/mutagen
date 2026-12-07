@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -117,6 +118,11 @@ type scanner struct {
 	newCache *Cache
 	// newIgnoreCache is the new ignored path behavior cache to populate.
 	newIgnoreCache ignore.IgnoreCache
+	// touchedCache and touchedIgnoreCache record the keys written to newCache
+	// and newIgnoreCache during an accelerated scan, where the new caches start
+	// as copies of the old ones. They are nil for other scans.
+	touchedCache       map[string]bool
+	touchedIgnoreCache map[ignore.IgnoreCacheKey]bool
 	// copyBuffer is the copy buffer used for computing file digests.
 	copyBuffer []byte
 	// deviceID is the device ID of the synchronization root filesystem.
@@ -250,6 +256,9 @@ func (s *scanner) file(
 	}
 
 	// Increment the total file count and size.
+	if s.touchedCache != nil {
+		s.touchedCache[path] = true
+	}
 	s.files++
 	s.totalFileSize += metadata.Size
 
@@ -462,6 +471,9 @@ func (s *scanner) directory(
 			ignoreBehavior = ignore.IgnoreCacheValue{Status: ignoreStatus, ContinueTraversal: continueTraversal}
 		}
 		s.newIgnoreCache[ignoreCacheKey] = ignoreBehavior
+		if s.touchedIgnoreCache != nil {
+			s.touchedIgnoreCache[ignoreCacheKey] = true
+		}
 		contentIgnoreMask := ignoreMask
 		if ignoreBehavior.Status == ignore.IgnoreStatusNominal {
 			if ignoreMask && !ignoreBehavior.ContinueTraversal {
@@ -531,46 +543,9 @@ func (s *scanner) directory(
 				contentDirty = true
 			}
 			if !contentDirty {
+				// The new caches start as copies of the old ones and the totals
+				// start from the baseline's, so reusing the entry is enough.
 				contents[contentName] = directoryBaseline
-				var missingCacheEntries bool
-				directoryBaseline.walk(contentPath, func(path string, entry *Entry) {
-					// Update total entry counts.
-					entryIsDirectoryKind := entry.Kind == EntryKind_Directory ||
-						entry.Kind == EntryKind_PhantomDirectory
-					if entryIsDirectoryKind {
-						s.directories++
-					} else if entry.Kind == EntryKind_File {
-						s.files++
-					} else if entry.Kind == EntryKind_SymbolicLink {
-						s.symbolicLinks++
-					}
-
-					// Propagate any ignore cache entries that we can.
-					if entry.Kind != EntryKind_Untracked && entry.Kind != EntryKind_Problematic {
-						ignoreCacheKey := ignore.IgnoreCacheKey{Path: path, Directory: entryIsDirectoryKind}
-						if ignoreBehavior, ok := s.ignoreCache[ignoreCacheKey]; ok {
-							s.newIgnoreCache[ignoreCacheKey] = ignoreBehavior
-						}
-					}
-
-					// Propagate digest cache entries and update total file
-					// size. Here we require exhaustive propagation to verify
-					// that the baseline corresponds to the provided cache,
-					// though note that this is not a full verification (e.g. we
-					// don't check that digests or modes match) because that
-					// would be too costly.
-					if entry.Kind == EntryKind_File {
-						if oldCacheEntry, ok := s.cache.Entries[path]; ok {
-							s.newCache.Entries[path] = oldCacheEntry
-							s.totalFileSize += oldCacheEntry.Size
-						} else {
-							missingCacheEntries = true
-						}
-					}
-				}, false)
-				if missingCacheEntries {
-					return nil, errors.New("old cache entries don't correspond to baseline")
-				}
 				continue
 			}
 		}
@@ -618,6 +593,16 @@ func (s *scanner) directory(
 		contents[contentName] = entry
 	}
 
+	// Account for baseline content that wasn't reused.
+	if baseline != nil {
+		prefix := fastpath.Joinable(path)
+		for name, old := range baseline.Contents {
+			if err := s.retire(prefix+name, old, contents[name]); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	// Determine the kind of directory that we'll yield. We could do more
 	// aggressive reification of phantom directories here (converting them to
 	// tracked if we already know that they contain trackable content), but
@@ -642,6 +627,52 @@ func (s *scanner) directory(
 		Kind:     directoryKind,
 		Contents: contents,
 	}, nil
+}
+
+// retire accounts for a baseline entry that an accelerated scan replaced with
+// a new entry (or removed): it subtracts the old entry's totals and drops cache
+// entries that the new scan didn't write. If the old entry is a directory that
+// was rescanned against itself, then only the directory node is retired here,
+// because that rescan handled its contents.
+func (s *scanner) retire(path string, old, new *Entry) error {
+	if new == old {
+		return nil
+	}
+	if old.Kind == EntryKind_Directory && new != nil &&
+		(new.Kind == EntryKind_Directory || new.Kind == EntryKind_PhantomDirectory) {
+		s.directories--
+		return nil
+	}
+	var missingCacheEntries bool
+	old.walk(path, func(path string, entry *Entry) {
+		switch entry.Kind {
+		case EntryKind_Directory, EntryKind_PhantomDirectory:
+			s.directories--
+		case EntryKind_File:
+			s.files--
+			if cached, ok := s.cache.Entries[path]; ok {
+				s.totalFileSize -= cached.Size
+			} else {
+				missingCacheEntries = true
+			}
+			if !s.touchedCache[path] {
+				delete(s.newCache.Entries, path)
+			}
+		case EntryKind_SymbolicLink:
+			s.symbolicLinks--
+		}
+		// Untracked and problematic entries don't record whether they were
+		// directories, so try both keys.
+		for _, directory := range [2]bool{false, true} {
+			if key := (ignore.IgnoreCacheKey{Path: path, Directory: directory}); !s.touchedIgnoreCache[key] {
+				delete(s.newIgnoreCache, key)
+			}
+		}
+	}, false)
+	if missingCacheEntries {
+		return errors.New("old cache entries don't correspond to baseline")
+	}
+	return nil
 }
 
 // Scan creates a new filesystem snapshot at the specified root. The only
@@ -840,8 +871,18 @@ func Scan(
 	if cacheLength := len(cache.Entries); cacheLength != 0 {
 		initialCacheCapacity = cacheLength
 	}
-	newCache := &Cache{
-		Entries: make(map[string]*CacheEntry, initialCacheCapacity),
+	// An accelerated scan of a directory root reuses unchanged baseline
+	// entries as they are, so it starts from copies of the old caches and the
+	// baseline's totals, then retires whatever it doesn't reuse.
+	accelerated := baseline != nil && rootKind == EntryKind_Directory
+	newCache := &Cache{}
+	var newIgnoreCache ignore.IgnoreCache
+	if accelerated {
+		newCache.Entries = maps.Clone(cache.Entries)
+		newIgnoreCache = maps.Clone(ignoreCache)
+	}
+	if newCache.Entries == nil {
+		newCache.Entries = make(map[string]*CacheEntry, initialCacheCapacity)
 	}
 
 	// Create a new ignore cache to populate. Estimate its capacity based on the
@@ -851,7 +892,9 @@ func Scan(
 	if ignoreCacheLength := len(ignoreCache); ignoreCacheLength != 0 {
 		initialIgnoreCacheCapacity = ignoreCacheLength
 	}
-	newIgnoreCache := make(ignore.IgnoreCache, initialIgnoreCacheCapacity)
+	if newIgnoreCache == nil {
+		newIgnoreCache = make(ignore.IgnoreCache, initialIgnoreCacheCapacity)
+	}
 
 	// Create a scanner.
 	s := &scanner{
@@ -871,6 +914,14 @@ func Scan(
 		recomposeUnicode:       decomposesUnicode,
 		preservesExecutability: preservesExecutability,
 	}
+	if accelerated {
+		s.touchedCache = make(map[string]bool)
+		s.touchedIgnoreCache = make(map[ignore.IgnoreCacheKey]bool)
+		s.directories = baseline.Directories
+		s.files = baseline.Files
+		s.symbolicLinks = baseline.SymbolicLinks
+		s.totalFileSize = baseline.TotalFileSize
+	}
 
 	// Handle the scan based on the root type.
 	var content *Entry
@@ -880,6 +931,9 @@ func Scan(
 			directoryBaseline = baseline.Content
 		}
 		content, err = s.directory("", nil, metadata, directoryRoot, directoryBaseline, false)
+		if accelerated && err == nil {
+			err = s.retire("", directoryBaseline, content)
+		}
 	} else if rootKind == EntryKind_File {
 		content, err = s.file("", nil, metadata, fileRoot)
 	} else {

@@ -2,6 +2,7 @@ package remote
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -34,6 +35,9 @@ type endpointClient struct {
 	// lastSnapshotBytes is the serialized form of the last snapshot received
 	// from the remote endpoint.
 	lastSnapshotBytes []byte
+	// lastSnapshot is the snapshot decoded from lastSnapshotBytes. Snapshots
+	// aren't modified once returned, so identical bytes can reuse it.
+	lastSnapshot *core.Snapshot
 }
 
 // NewEndpoint creates a new remote synchronization.Endpoint operating over the
@@ -339,6 +343,11 @@ func (c *endpointClient) Scan(ctx context.Context, ancestor *core.Entry, full bo
 		)
 	}
 
+	// If the remote snapshot hasn't changed, then reuse the decoded snapshot.
+	if c.lastSnapshot != nil && bytes.Equal(snapshotBytes, c.lastSnapshotBytes) {
+		return c.lastSnapshot, nil, false
+	}
+
 	// Unmarshal the snapshot.
 	snapshot := &core.Snapshot{}
 	if err := proto.Unmarshal(snapshotBytes, snapshot); err != nil {
@@ -365,6 +374,7 @@ func (c *endpointClient) Scan(ctx context.Context, ancestor *core.Entry, full bo
 	// receive a populated snapshot.
 	if snapshot.Content != nil {
 		c.lastSnapshotBytes = snapshotBytes
+		c.lastSnapshot = snapshot
 	}
 
 	// Success.
