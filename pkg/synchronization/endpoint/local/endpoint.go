@@ -7,6 +7,7 @@ import (
 	"hash"
 	"io"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -35,6 +36,9 @@ const (
 	// minimumCacheSaveInterval is the minimum interval at which caches are
 	// written to disk asynchronously.
 	minimumCacheSaveInterval = 60 * time.Second
+	// recursiveWatchBackstopInterval is the interval of the full rescan that
+	// backs up emulated recursive watching on Linux.
+	recursiveWatchBackstopInterval = time.Minute
 	// watchPollScanSignalCoalescingWindow is the time interval over which
 	// triggering of scan operations by the non-recursive watch in watchPoll
 	// will be coalesced.
@@ -826,6 +830,16 @@ func (e *endpoint) watchRecursive(ctx context.Context, pollingInterval uint32) {
 	timeutil.StopAndDrainTimer(timer)
 	defer timer.Stop()
 
+	// Linux recursive watching is emulated with per-directory inotify watches,
+	// so rescan fully now and then as a backstop for missed events. The rescan
+	// holds the scan lock, so it runs far less often than polling would.
+	var backstop <-chan time.Time
+	if runtime.GOOS == "linux" {
+		backstopTicker := time.NewTicker(recursiveWatchBackstopInterval)
+		defer backstopTicker.Stop()
+		backstop = backstopTicker.C
+	}
+
 	// Loop until cancellation.
 	var err error
 WatchEstablishment:
@@ -949,6 +963,24 @@ WatchEstablishment:
 
 				// Retry watch establishment.
 				continue WatchEstablishment
+			case <-backstop:
+				// Only signal when the backstop finds what the watcher missed.
+				e.lockScanLock(context.Background())
+				if e.accelerate {
+					previous := e.snapshot
+					if err := e.scan(ctx, nil, nil); err != nil {
+						logger.Debug("Backstop scan failed:", err)
+					} else if !e.snapshot.Equal(previous) {
+						logger.Debug("Backstop scan found unreported changes")
+						e.pollSignal.Strobe()
+					} else {
+						// Keep the unchanged snapshot (whose entries the new
+						// caches also describe) so that work keyed on it, such
+						// as its encoding, stays reusable.
+						e.snapshot = previous
+					}
+				}
+				e.unlockScanLock()
 			case path := <-watcher.Events():
 				// Filter temporary files and log the event. Recursive watchers
 				// return watch-root-relative paths, so we can use our fast-path
