@@ -166,6 +166,9 @@ type endpoint struct {
 	cache *core.Cache
 	// ignorer is the ignorer to use for scans.
 	ignorer ignore.Ignorer
+	// watchIgnorer is an ignorer identical to ignorer that's used only by the
+	// recursive watcher's filter.
+	watchIgnorer ignore.Ignorer
 	// ignoreCache is the ignore cache from the last successful scan on the
 	// endpoint.
 	ignoreCache ignore.IgnoreCache
@@ -313,6 +316,19 @@ func NewEndpoint(
 	}
 	if ignoreVCSMode == ignore.IgnoreVCSMode_IgnoreVCSModeIgnore {
 		ignorer = ignore.IgnoreVCS(ignorer)
+	}
+
+	// Create a second, identical ignorer for the recursive watcher's filter:
+	// ignorers aren't safe for concurrent usage and the watcher runs alongside
+	// scans. The ignores were validated by the construction above.
+	var watchIgnorer ignore.Ignorer
+	if ignoreSyntax == ignore.Syntax_SyntaxMutagen {
+		watchIgnorer, _ = mutagenignore.NewIgnorer(ignores)
+	} else {
+		watchIgnorer, _ = dockerignore.NewIgnorer(ignores)
+	}
+	if ignoreVCSMode == ignore.IgnoreVCSMode_IgnoreVCSModeIgnore {
+		watchIgnorer = ignore.IgnoreVCS(watchIgnorer)
 	}
 
 	// Track whether or not any non-default ownership or directory permissions
@@ -487,6 +503,7 @@ func NewEndpoint(
 		hasher:                       hasherFactory(),
 		cache:                        cache,
 		ignorer:                      ignorer,
+		watchIgnorer:                 watchIgnorer,
 		stager: staging.NewStager(
 			stagingRoot,
 			hideStagingRoot,
@@ -809,6 +826,20 @@ func (e *endpoint) watchPoll(ctx context.Context, pollingInterval uint32, nonRec
 
 // watchRecursive is the watch loop for platforms where native recursive
 // watching facilities are available.
+// watchFilter implements watching.WatchFilter using the endpoint's ignores, so
+// that the recursive watcher skips exactly what scans skip.
+func (e *endpoint) watchFilter(path string, directory, parentMasked bool) (bool, bool) {
+	status, continueTraversal := e.watchIgnorer.Ignore(path, directory)
+	switch status {
+	case ignore.IgnoreStatusIgnored:
+		return !continueTraversal, true
+	case ignore.IgnoreStatusUnignored:
+		return false, false
+	default:
+		return parentMasked && !continueTraversal, parentMasked
+	}
+}
+
 func (e *endpoint) watchRecursive(ctx context.Context, pollingInterval uint32) {
 	// Create a sublogger.
 	logger := e.logger.Sublogger("watching")
@@ -830,11 +861,14 @@ func (e *endpoint) watchRecursive(ctx context.Context, pollingInterval uint32) {
 	timeutil.StopAndDrainTimer(timer)
 	defer timer.Stop()
 
-	// Linux recursive watching is emulated with per-directory inotify watches,
-	// so rescan fully now and then as a backstop for missed events. The rescan
-	// holds the scan lock, so it runs far less often than polling would.
+	// Rescan fully now and then as a backstop for changes that the watcher
+	// doesn't report: Linux recursive watching is emulated with per-directory
+	// inotify watches, and macOS only reports a write once the file is closed,
+	// so a log that a process holds open would otherwise wait for an unrelated
+	// event. The rescan holds the scan lock, so it runs far less often than
+	// polling would.
 	var backstop <-chan time.Time
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
 		backstopTicker := time.NewTicker(recursiveWatchBackstopInterval)
 		defer backstopTicker.Stop()
 		backstop = backstopTicker.C
@@ -846,7 +880,7 @@ WatchEstablishment:
 	for {
 		// Attempt to establish the watch.
 		logger.Debug("Attempting to establish recursive watch")
-		watcher, err = watching.NewRecursiveWatcher(e.root)
+		watcher, err = watching.NewFilteredRecursiveWatcher(e.root, e.watchFilter)
 		if err != nil {
 			// Log the failure.
 			logger.Debug("Unable to establish recursive watch:", err)

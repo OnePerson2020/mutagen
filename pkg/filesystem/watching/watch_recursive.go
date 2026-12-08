@@ -15,3 +15,12 @@ type RecursiveWatcher interface {
 	// associated with the watcher.
 	Terminate() error
 }
+
+// WatchFilter decides what a filtered recursive watcher leaves alone. It
+// receives a target-relative path, whether or not that path is a directory, and
+// whether or not the parent directory's contents are masked (as the filter
+// reported for the parent; false for the target itself). It reports whether to
+// skip the path (for a directory, neither it nor anything beneath it is
+// watched; for other content, its events aren't reported) and whether the
+// path's own contents are masked.
+type WatchFilter func(path string, directory, parentMasked bool) (skip, masked bool)
