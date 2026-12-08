@@ -1001,7 +1001,7 @@ WatchEstablishment:
 				// Only signal when the backstop finds what the watcher missed.
 				e.lockScanLock(context.Background())
 				if e.accelerate {
-					previous := e.snapshot
+					previous, previousCache := e.snapshot, e.cache
 					if err := e.scan(ctx, nil, nil); err != nil {
 						logger.Debug("Backstop scan failed:", err)
 					} else if !e.snapshot.Equal(previous) {
@@ -1010,8 +1010,14 @@ WatchEstablishment:
 					} else {
 						// Keep the unchanged snapshot (whose entries the new
 						// caches also describe) so that work keyed on it, such
-						// as its encoding, stays reusable.
+						// as its encoding, stays reusable. Likewise the cache, if
+						// the scan left it as it was: the cache saver compares
+						// pointers, and would otherwise rewrite the whole cache
+						// file after every backstop scan.
 						e.snapshot = previous
+						if e.cache.Equal(previousCache) {
+							e.cache = previousCache
+						}
 					}
 				}
 				e.unlockScanLock()
